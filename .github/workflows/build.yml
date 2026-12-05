@@ -34,6 +34,14 @@ jobs:
                   versionCode 1
                   versionName '1.0'
               }
+              signingConfigs {
+                  debug {
+                      storeFile file('../debug.keystore')
+                      storePassword 'android'
+                      keyAlias 'androiddebugkey'
+                      keyPassword 'android'
+                  }
+              }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
@@ -48,6 +56,11 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET"/>
               <uses-permission android:name="android.permission.RECORD_AUDIO"/>
               <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
               <queries>
                   <intent><action android:name="android.speech.RecognitionService"/></intent>
                   <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
@@ -63,33 +76,18 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <service android:name=".JarvisService" android:exported="false"
+                      android:foregroundServiceType="microphone"/>
               </application>
           </manifest>
           JEOF
           mkdir -p app/src/main/java/com/flex/jarvis
-          cat > app/src/main/java/com/flex/jarvis/MainActivity.kt <<'JEOF'
+          cat > app/src/main/java/com/flex/jarvis/Brain.kt <<'JEOF'
           package com.flex.jarvis
 
-          import android.Manifest
-          import android.app.Activity
-          import android.app.AlertDialog
+          import android.content.Context
           import android.content.Intent
-          import android.content.pm.PackageManager
-          import android.graphics.Color
-          import android.graphics.drawable.GradientDrawable
           import android.net.Uri
-          import android.os.Bundle
-          import android.os.Handler
-          import android.os.Looper
-          import android.speech.RecognitionListener
-          import android.speech.RecognizerIntent
-          import android.speech.SpeechRecognizer
-          import android.speech.tts.TextToSpeech
-          import android.speech.tts.UtteranceProgressListener
-          import android.text.InputType
-          import android.view.Gravity
-          import android.view.ViewGroup
-          import android.widget.*
           import org.json.JSONArray
           import org.json.JSONObject
           import java.net.HttpURLConnection
@@ -98,196 +96,47 @@ jobs:
           import java.util.Date
           import java.util.Locale
 
-          class MainActivity : Activity() {
-              private val tr = Locale("tr", "TR")
-              private val BG = Color.parseColor("#02060d")
-              private val ACC = Color.parseColor("#00d4ff")
-              private lateinit var orb: OrbView
-              private lateinit var status: TextView
-              private lateinit var log: LinearLayout
-              private lateinit var sv: ScrollView
-              private lateinit var input: EditText
-              private lateinit var micBtn: Button
-              private var sr: SpeechRecognizer? = null
-              private var tts: TextToSpeech? = null
-              private var ttsReady = false
-              private var live = false
-              private var busy = false
-              private var speaking = false
-              private val hist = mutableListOf<Pair<String, String>>()
-              private val main = Handler(Looper.getMainLooper())
-              private val prefs by lazy { getSharedPreferences("jarvis", MODE_PRIVATE) }
+          object Shared {
+              @Volatile var uiActive = false
+              @Volatile var serviceOn = false
+          }
+
+          class Brain private constructor(private val ctx: Context) {
+              companion object {
+                  private var inst: Brain? = null
+                  @Synchronized fun of(c: Context): Brain = inst ?: Brain(c.applicationContext).also { inst = it }
+              }
+
+              val tr = Locale("tr", "TR")
+              private val prefs = ctx.getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+              val hist = mutableListOf<Pair<String, String>>()
 
               private val SYS = "Sen JARVIS'sin: Tony Stark'in yapay zeka asistani gibi zeki, kibar, hafif esprili birisin. " +
                   "Turkce konus. Kisa ve net ol, cevaplar telefonda sesli okunacak; madde isareti, yildiz ve emoji kullanma. " +
                   "Kullanici bir sey sorarsa dogrusunu soyle, 'neden' ve 'neden olmasin' yonlerini acikla, gerekirse fikir sun. " +
-                  "Kullanici genc olabilir. Saglik sorunlarinda teshis koyma; dinlenmeyi ve bir yetiskine ya da doktora soylemeyi oner, ciddi belirtilerde 112. Kullanici cok kotu hissediyor ya da kendine zarar vermekten bahsediyorsa sicak ve destekleyici ol, guvendigi bir yetiskine ve 112ye yonlendir. " +
+                  "Kullanici genc olabilir. Saglik sorunlarinda teshis koyma; dinlenmeyi ve bir yetiskine ya da doktora soylemeyi oner, ciddi belirtilerde 112. " +
+                  "Kullanici cok kotu hissediyor ya da kendine zarar vermekten bahsediyorsa sicak ve destekleyici ol, guvendigi bir yetiskine ve 112ye yonlendir. " +
                   "Bilmedigini uydurma. Telefondaki uygulamalara ve kameraya sen dogrudan erisemezsin; bunu istenirse durustce soyle."
 
-              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-              private fun key() = prefs.getString("key", "") ?: ""
-
-              override fun onCreate(b: Bundle?) {
-                  super.onCreate(b)
-                  window.statusBarColor = BG
-                  window.navigationBarColor = BG
-                  val M = ViewGroup.LayoutParams.MATCH_PARENT
-                  val W = ViewGroup.LayoutParams.WRAP_CONTENT
-                  val root = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL; setBackgroundColor(BG); fitsSystemWindows = true
-                  }
-                  status = TextView(this).apply {
-                      text = "HAZIR"; setTextColor(ACC); textSize = 13f; gravity = Gravity.CENTER
-                      letterSpacing = 0.3f; setPadding(0, dp(12), 0, 0)
-                  }
-                  orb = OrbView(this)
-                  orb.setOnClickListener { toggleLive() }
-                  sv = ScrollView(this)
-                  log = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(4), dp(12), dp(4)) }
-                  sv.addView(log)
-                  input = EditText(this).apply {
-                      hint = "Jarvis'e yaz..."; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
-                      setSingleLine(true); imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
-                  }
-                  input.setOnEditorActionListener { _, _, _ -> send(); true }
-                  val sendBtn = Button(this).apply { text = "➤"; setOnClickListener { send() } }
-                  micBtn = Button(this).apply { text = "🎤"; setOnClickListener { toggleLive() } }
-                  val setBtn = Button(this).apply { text = "⚙"; setOnClickListener { keyDialog() } }
-                  val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(4), dp(8), dp(8)) }
-                  bar.addView(input, LinearLayout.LayoutParams(0, W, 1f))
-                  bar.addView(sendBtn, LinearLayout.LayoutParams(dp(52), W))
-                  bar.addView(micBtn, LinearLayout.LayoutParams(dp(52), W))
-                  bar.addView(setBtn, LinearLayout.LayoutParams(dp(52), W))
-                  root.addView(status, LinearLayout.LayoutParams(M, W))
-                  root.addView(orb, LinearLayout.LayoutParams(M, 0, 1.1f))
-                  root.addView(sv, LinearLayout.LayoutParams(M, 0, 1f))
-                  root.addView(bar, LinearLayout.LayoutParams(M, W))
-                  setContentView(root)
-
+              init {
                   try {
                       val a = JSONArray(prefs.getString("hist", "[]"))
                       for (i in 0 until a.length()) { val o = a.getJSONArray(i); hist.add(o.getString(0) to o.getString(1)) }
                   } catch (e: Exception) {}
-                  hist.takeLast(6).forEach { addMsg(it.first == "user", it.second) }
-
-                  tts = TextToSpeech(this) { st ->
-                      if (st == TextToSpeech.SUCCESS) {
-                          val r = tts!!.setLanguage(tr)
-                          ttsReady = r >= TextToSpeech.LANG_AVAILABLE
-                          if (!ttsReady) addMsg(false, "Turkce ses verisi yok. Ayarlar > Metin okuma bolumunden Turkce sesi indir.")
-                          tts!!.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                              override fun onStart(id: String?) { runOnUiThread { setState(3) } }
-                              override fun onDone(id: String?) { runOnUiThread { speaking = false; afterSpeak() } }
-                              @Deprecated("x") override fun onError(id: String?) { runOnUiThread { speaking = false; afterSpeak() } }
-                          })
-                      }
-                  }
-                  if (key().isEmpty()) addMsg(false, "Merhaba. Once sag alttaki ⚙ dugmesinden Gemini API anahtarini gir, sonra kureye dokunup konus.")
               }
 
-              private fun setState(s: Int) {
-                  orb.state = s
-                  status.text = arrayOf("HAZIR", "DINLIYORUM", "DUSUNUYORUM", "KONUSUYORUM")[s]
-              }
+              fun key(): String = prefs.getString("key", "") ?: ""
+              fun setKey(k: String) { prefs.edit().putString("key", k).apply() }
 
-              private fun addMsg(user: Boolean, text: String): TextView {
-                  val tv = TextView(this).apply {
-                      this.text = text; setTextColor(Color.parseColor("#d8f3ff")); textSize = 15f
-                      setPadding(dp(12), dp(8), dp(12), dp(8))
-                      background = GradientDrawable().apply {
-                          cornerRadius = dp(12).toFloat()
-                          setColor(Color.parseColor(if (user) "#0b2a3a" else "#0a1620"))
-                          setStroke(dp(1), Color.parseColor("#17485f"))
-                      }
-                  }
-                  val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                  lp.setMargins(0, dp(4), 0, dp(4))
-                  lp.gravity = if (user) Gravity.END else Gravity.START
-                  log.addView(tv, lp)
-                  sv.post { sv.fullScroll(ScrollView.FOCUS_DOWN) }
-                  return tv
-              }
-
-              private fun save() {
+              @Synchronized fun save() {
                   val a = JSONArray()
                   hist.takeLast(40).forEach { a.put(JSONArray().put(it.first).put(it.second)) }
                   prefs.edit().putString("hist", a.toString()).apply()
               }
 
-              private fun keyDialog() {
-                  val et = EditText(this).apply {
-                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                      hint = "AIza..."; setText(key())
-                  }
-                  AlertDialog.Builder(this).setTitle("Gemini API anahtari").setView(et)
-                      .setPositiveButton("Kaydet") { _, _ -> prefs.edit().putString("key", et.text.toString().trim()).apply() }
-                      .setNegativeButton("Iptal", null).show()
+              private fun openUrl(u: String) {
+                  ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
               }
-
-              private fun send() {
-                  val s = input.text.toString().trim()
-                  if (s.isNotEmpty()) { input.setText(""); handle(s) }
-              }
-
-              // ---- ses girisi ----
-              private fun toggleLive() {
-                  if (live) {
-                      live = false; micBtn.text = "🎤"; sr?.cancel(); tts?.stop(); speaking = false; setState(0)
-                  } else {
-                      live = true; micBtn.text = "⏹"; startListening()
-                  }
-              }
-
-              private fun startListening() {
-                  if (busy || speaking || !live) return
-                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1); return
-                  }
-                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                      addMsg(false, "Bu telefonda ses tanima servisi yok. Google uygulamasini guncelle."); live = false; micBtn.text = "🎤"; return
-                  }
-                  if (sr == null) { sr = SpeechRecognizer.createSpeechRecognizer(this); sr!!.setRecognitionListener(listener) }
-                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR")
-                      .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                  sr!!.startListening(i)
-                  setState(1)
-              }
-
-              override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, g: IntArray) {
-                  super.onRequestPermissionsResult(rc, p, g)
-                  if (g.isNotEmpty() && g[0] == PackageManager.PERMISSION_GRANTED) startListening()
-                  else { live = false; micBtn.text = "🎤"; addMsg(false, "Mikrofon izni gerekli.") }
-              }
-
-              private val listener = object : RecognitionListener {
-                  override fun onReadyForSpeech(p: Bundle?) {}
-                  override fun onBeginningOfSpeech() {}
-                  override fun onRmsChanged(v: Float) {}
-                  override fun onBufferReceived(b: ByteArray?) {}
-                  override fun onEndOfSpeech() {}
-                  override fun onEvent(t: Int, b: Bundle?) {}
-                  override fun onPartialResults(r: Bundle?) {
-                      val l = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                      if (!l.isNullOrEmpty()) input.setText(l[0])
-                  }
-                  override fun onResults(r: Bundle?) {
-                      val l = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                      input.setText("")
-                      val s = l?.firstOrNull()?.trim().orEmpty()
-                      if (s.isNotEmpty()) handle(s) else if (live) main.postDelayed({ startListening() }, 300)
-                  }
-                  override fun onError(e: Int) {
-                      input.setText("")
-                      if (e == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) { live = false; micBtn.text = "🎤"; setState(0); return }
-                      sr?.cancel()
-                      if (live) main.postDelayed({ startListening() }, 600) else setState(0)
-                  }
-              }
-
-              // ---- komutlar ----
-              private fun openUrl(u: String) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 
               private fun local(l: String): String? {
                   if (Regex("^(dur|sus|sessiz)\\b.{0,8}$").containsMatchIn(l)) return ""
@@ -295,8 +144,8 @@ jobs:
                       return "Bunu duyduğuma çok üzüldüm. Yalnız değilsin. Lütfen şu an yanındaki bir yetişkine, anne babana ya da güvendiğin birine söyle. Kendini tehlikede hissediyorsan hemen 112'yi ara. İstersen burada seninle konuşmaya devam ederim."
                   val haberIstek = (l.contains("haberler") || (l.contains("haber") && Regex("\\b(aç|ac|göster|goster)\\b").containsMatchIn(l))) && !l.contains("ne haber")
                   if (haberIstek) { openUrl("https://news.google.com/home?hl=tr&gl=TR&ceid=TR:tr"); return "Bugünün haberlerini açıyorum." }
-                  if (l.contains("saat kac")) return "Saat " + SimpleDateFormat("HH:mm", tr).format(Date())
-                  if (l.contains("bugun gunlerden") || l.contains("bugün günlerden") || l.contains("tarih"))
+                  if (l.contains("saat kaç")) return "Saat " + SimpleDateFormat("HH:mm", tr).format(Date())
+                  if (l.contains("bugün günlerden") || l.contains("tarih"))
                       return "Bugün " + SimpleDateFormat("d MMMM yyyy EEEE", tr).format(Date())
                   val a = Regex("^ara\\s+(.+)$|^(.+)\\s+ara$").find(l)
                   if (a != null) {
@@ -307,11 +156,11 @@ jobs:
                   if (m != null) {
                       val name = m.groupValues[1].replace("uygulamasını", "").replace("uygulamasi", "").trim()
                       if (name.isNotEmpty() && name.length < 25) {
-                          val pm = packageManager
+                          val pm = ctx.packageManager
                           val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
                           val hit = apps.firstOrNull { it.loadLabel(pm).toString().lowercase(tr).contains(name) }
                           val li = hit?.let { pm.getLaunchIntentForPackage(it.activityInfo.packageName) }
-                          if (li != null) { startActivity(li); return "$name açılıyor." }
+                          if (li != null) { li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(li); return "$name açılıyor." }
                       }
                   }
                   return null
@@ -327,27 +176,25 @@ jobs:
                   return null
               }
 
-              private fun handle(text: String) {
-                  if (busy) return
-                  addMsg(true, text)
-                  tts?.stop(); speaking = false
+              /** Hizli yerel cevap. null = yapay zekaya sorulmali. "" = sustur. */
+              fun quick(text: String): String? {
                   val l = text.lowercase(tr)
                   val lc = local(l) ?: (if (key().isEmpty()) offline(l) else null)
                   if (lc != null) {
-                      if (lc.isEmpty()) { setState(0); return }
+                      if (lc.isEmpty()) return ""
                       hist.add("user" to text); hist.add("model" to lc); save()
-                      addMsg(false, lc); speak(lc); return
+                      return lc
                   }
-                  if (key().isEmpty()) { val m = "API anahtarı yok. Sağ alttaki ⚙ düğmesinden gir."; addMsg(false, m); speak(m); return }
-                  busy = true; setState(2)
+                  if (key().isEmpty()) return "API anahtarı yok. Sohbet için uygulamada sağ alttaki ayar düğmesinden anahtar gir."
+                  return null
+              }
+
+              /** Aga bagli, ayri thread'de cagir. */
+              fun ask(text: String): String {
                   hist.add("user" to text)
-                  Thread {
-                      val r = try { gemini() } catch (e: Exception) { "Bir hata oldu: " + (e.message ?: "bilinmiyor").take(150) }
-                      runOnUiThread {
-                          busy = false; hist.add("model" to r); save()
-                          addMsg(false, r); speak(r)
-                      }
-                  }.start()
+                  val r = try { gemini() } catch (e: Exception) { "Bir hata oldu: " + (e.message ?: "bilinmiyor").take(150) }
+                  hist.add("model" to r); save()
+                  return r
               }
 
               private fun gemini(): String {
@@ -379,12 +226,411 @@ jobs:
                   for (i in 0 until parts.length()) sb.append(parts.getJSONObject(i).optString("text"))
                   return sb.toString().ifBlank { "Cevap alınamadı." }
               }
+          }
+          JEOF
+          mkdir -p app/src/main/java/com/flex/jarvis
+          cat > app/src/main/java/com/flex/jarvis/JarvisService.kt <<'JEOF'
+          package com.flex.jarvis
+
+          import android.Manifest
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.graphics.drawable.Icon
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+
+          class JarvisService : Service() {
+              private val main = Handler(Looper.getMainLooper())
+              private lateinit var brain: Brain
+              private var sr: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var running = false
+              private var listening = false
+              private var speaking = false
+              private var busy = false
+              private var awaitingCommand = false
+              private val wake = Regex("(hey |hay |ey )?[jcçh]arv[iı]s[a-zçğıöşü']*")
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  brain = Brain.of(this)
+                  tts = TextToSpeech(this) { st ->
+                      if (st == TextToSpeech.SUCCESS) {
+                          ttsReady = tts!!.setLanguage(brain.tr) >= TextToSpeech.LANG_AVAILABLE
+                          tts!!.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                              override fun onStart(id: String?) {}
+                              override fun onDone(id: String?) { main.post { speaking = false; main.postDelayed({ listen() }, 300) } }
+                              @Deprecated("x") override fun onError(id: String?) { main.post { speaking = false; main.postDelayed({ listen() }, 300) } }
+                          })
+                      }
+                  }
+              }
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (i?.action == "STOP") { Shared.serviceOn = false; stopSelf(); return START_NOT_STICKY }
+                  val n = notif()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  else startForeground(1, n)
+                  Shared.serviceOn = true
+                  running = true
+                  main.removeCallbacks(tick)
+                  main.post(tick)
+                  return START_STICKY
+              }
+
+              private fun notif(): Notification {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW))
+                  val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  val stop = PendingIntent.getService(this, 1, Intent(this, JarvisService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
+                  return Notification.Builder(this, "jarvis")
+                      .setContentTitle("Jarvis dinliyor")
+                      .setContentText("\"Hey Jarvis\" de")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentIntent(open)
+                      .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Durdur", stop).build())
+                      .setOngoing(true).build()
+              }
+
+              // her 1.5 sn: uygulama acikken sus, kapaliyken dinle (takilmalara karsi bekci)
+              private val tick = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      if (Shared.uiActive) { if (listening) { sr?.cancel(); listening = false } }
+                      else if (!listening && !speaking && !busy) listen()
+                      main.postDelayed(this, 1500)
+                  }
+              }
+
+              private fun listen() {
+                  if (!running || listening || speaking || busy || Shared.uiActive) return
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { stopSelf(); return }
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) return
+                  if (sr == null) { sr = SpeechRecognizer.createSpeechRecognizer(this); sr!!.setRecognitionListener(l) }
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR")
+                  try { listening = true; sr!!.startListening(i) } catch (e: Exception) { listening = false }
+              }
+
+              private val l = object : RecognitionListener {
+                  override fun onReadyForSpeech(p: Bundle?) {}
+                  override fun onBeginningOfSpeech() {}
+                  override fun onRmsChanged(v: Float) {}
+                  override fun onBufferReceived(b: ByteArray?) {}
+                  override fun onEndOfSpeech() {}
+                  override fun onEvent(t: Int, b: Bundle?) {}
+                  override fun onPartialResults(r: Bundle?) {}
+                  override fun onResults(r: Bundle?) {
+                      listening = false
+                      val s = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                      if (s.isNotEmpty()) heard(s) else main.postDelayed({ listen() }, 300)
+                  }
+                  override fun onError(e: Int) {
+                      listening = false; awaitingCommand = false
+                      sr?.cancel()
+                      main.postDelayed({ listen() }, 700)
+                  }
+              }
+
+              private fun heard(t: String) {
+                  val s = t.lowercase(brain.tr).trim()
+                  if (awaitingCommand) { awaitingCommand = false; run(s); return }
+                  val m = wake.find(s)
+                  if (m == null) { main.postDelayed({ listen() }, 200); return }
+                  val cmd = s.removeRange(m.range).trim(' ', ',', '.')
+                  if (cmd.length < 2) { awaitingCommand = true; say("Efendim?") } else run(cmd)
+              }
+
+              private fun run(cmd: String) {
+                  val q = brain.quick(cmd)
+                  if (q != null) { if (q.isNotEmpty()) say(q) else listen(); return }
+                  busy = true
+                  Thread {
+                      val r = brain.ask(cmd)
+                      main.post { busy = false; say(r) }
+                  }.start()
+              }
+
+              private fun say(t: String) {
+                  if (!ttsReady) { main.postDelayed({ listen() }, 300); return }
+                  speaking = true
+                  tts?.speak(t.replace(Regex("[*#_`]"), "").take(3500), TextToSpeech.QUEUE_FLUSH, null, "s" + System.nanoTime())
+              }
+
+              override fun onDestroy() {
+                  running = false; Shared.serviceOn = false
+                  main.removeCallbacksAndMessages(null)
+                  sr?.destroy(); tts?.shutdown()
+                  super.onDestroy()
+              }
+          }
+          JEOF
+          mkdir -p app/src/main/java/com/flex/jarvis
+          cat > app/src/main/java/com/flex/jarvis/MainActivity.kt <<'JEOF'
+          package com.flex.jarvis
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.PowerManager
+          import android.provider.Settings
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private val BG = Color.parseColor("#02060d")
+              private val ACC = Color.parseColor("#00d4ff")
+              private lateinit var orb: OrbView
+              private lateinit var status: TextView
+              private lateinit var log: LinearLayout
+              private lateinit var sv: ScrollView
+              private lateinit var input: EditText
+              private lateinit var micBtn: Button
+              private lateinit var bgBtn: Button
+              private var sr: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var live = false
+              private var busy = false
+              private var speaking = false
+              private val main = Handler(Looper.getMainLooper())
+              private val brain by lazy { Brain.of(this) }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.statusBarColor = BG
+                  window.navigationBarColor = BG
+                  val M = ViewGroup.LayoutParams.MATCH_PARENT
+                  val W = ViewGroup.LayoutParams.WRAP_CONTENT
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setBackgroundColor(BG); fitsSystemWindows = true
+                  }
+                  status = TextView(this).apply {
+                      text = "HAZIR"; setTextColor(ACC); textSize = 13f; gravity = Gravity.CENTER
+                      letterSpacing = 0.3f; setPadding(0, dp(12), 0, 0)
+                  }
+                  orb = OrbView(this)
+                  orb.setOnClickListener { toggleLive() }
+                  sv = ScrollView(this)
+                  log = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(4), dp(12), dp(4)) }
+                  sv.addView(log)
+                  input = EditText(this).apply {
+                      hint = "Jarvis'e yaz..."; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+                      setSingleLine(true); imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+                  }
+                  input.setOnEditorActionListener { _, _, _ -> send(); true }
+                  val sendBtn = Button(this).apply { text = "➤"; setOnClickListener { send() } }
+                  micBtn = Button(this).apply { text = "🎤"; setOnClickListener { toggleLive() } }
+                  bgBtn = Button(this).apply { text = "👂"; setOnClickListener { toggleBg() } }
+                  val setBtn = Button(this).apply { text = "⚙"; setOnClickListener { keyDialog() } }
+                  val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(4), dp(4), dp(4), dp(8)) }
+                  bar.addView(input, LinearLayout.LayoutParams(0, W, 1f))
+                  for (x in listOf(sendBtn, micBtn, bgBtn, setBtn)) bar.addView(x, LinearLayout.LayoutParams(dp(50), W))
+                  root.addView(status, LinearLayout.LayoutParams(M, W))
+                  root.addView(orb, LinearLayout.LayoutParams(M, 0, 1.1f))
+                  root.addView(sv, LinearLayout.LayoutParams(M, 0, 1f))
+                  root.addView(bar, LinearLayout.LayoutParams(M, W))
+                  setContentView(root)
+
+                  brain.hist.takeLast(6).forEach { addMsg(it.first == "user", it.second) }
+
+                  tts = TextToSpeech(this) { st ->
+                      if (st == TextToSpeech.SUCCESS) {
+                          ttsReady = tts!!.setLanguage(brain.tr) >= TextToSpeech.LANG_AVAILABLE
+                          if (!ttsReady) addMsg(false, "Türkçe ses verisi yok. Ayarlar > Metin okuma bölümünden Türkçe sesi indir.")
+                          tts!!.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                              override fun onStart(id: String?) { runOnUiThread { setState(3) } }
+                              override fun onDone(id: String?) { runOnUiThread { speaking = false; afterSpeak() } }
+                              @Deprecated("x") override fun onError(id: String?) { runOnUiThread { speaking = false; afterSpeak() } }
+                          })
+                      }
+                  }
+                  if (brain.key().isEmpty()) addMsg(false, "Merhaba. Komutlar anahtarsız çalışır. Sohbet için sağ alttaki ⚙ düğmesinden Gemini anahtarı gir. 👂 düğmesi arka planda \"Hey Jarvis\" dinlemeyi açar.")
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  Shared.uiActive = true
+                  bgBtn.text = if (Shared.serviceOn) "👂✓" else "👂"
+              }
+
+              private fun setState(s: Int) {
+                  orb.state = s
+                  status.text = arrayOf("HAZIR", "DİNLİYORUM", "DÜŞÜNÜYORUM", "KONUŞUYORUM")[s]
+              }
+
+              private fun addMsg(user: Boolean, text: String): TextView {
+                  val tv = TextView(this).apply {
+                      this.text = text; setTextColor(Color.parseColor("#d8f3ff")); textSize = 15f
+                      setPadding(dp(12), dp(8), dp(12), dp(8))
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(12).toFloat()
+                          setColor(Color.parseColor(if (user) "#0b2a3a" else "#0a1620"))
+                          setStroke(dp(1), Color.parseColor("#17485f"))
+                      }
+                  }
+                  val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                  lp.setMargins(0, dp(4), 0, dp(4))
+                  lp.gravity = if (user) Gravity.END else Gravity.START
+                  log.addView(tv, lp)
+                  sv.post { sv.fullScroll(ScrollView.FOCUS_DOWN) }
+                  return tv
+              }
+
+              private fun keyDialog() {
+                  val et = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      hint = "AIza..."; setText(brain.key())
+                  }
+                  AlertDialog.Builder(this).setTitle("Gemini API anahtarı").setView(et)
+                      .setPositiveButton("Kaydet") { _, _ -> brain.setKey(et.text.toString().trim()) }
+                      .setNegativeButton("İptal", null).show()
+              }
+
+              private fun send() {
+                  val s = input.text.toString().trim()
+                  if (s.isNotEmpty()) { input.setText(""); handle(s) }
+              }
+
+              // ---- arka plan dinleme ----
+              private fun toggleBg() {
+                  if (Shared.serviceOn) {
+                      stopService(Intent(this, JarvisService::class.java)); Shared.serviceOn = false
+                      bgBtn.text = "👂"; addMsg(false, "Arka plan dinleme kapandı."); return
+                  }
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+                      addMsg(false, "Mikrofon iznini ver, sonra 👂 düğmesine tekrar dokun."); return
+                  }
+                  if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 3)
+                      addMsg(false, "Bildirim iznini ver, sonra 👂 düğmesine tekrar dokun."); return
+                  }
+                  if (!Settings.canDrawOverlays(this)) {
+                      addMsg(false, "Açılan ekranda Jarvis için \"Diğer uygulamaların üzerinde göster\" iznini aç, geri gel ve 👂 düğmesine tekrar dokun. (Arka plandan uygulama açabilmem için gerekli.)")
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))); return
+                  }
+                  val pm = getSystemService(PowerManager::class.java)
+                  if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                      addMsg(false, "Pil kısıtlamasını kaldırmama izin ver, sonra 👂 düğmesine tekrar dokun. (Yoksa telefon beni uyutur.)")
+                      startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))); return
+                  }
+                  startForegroundService(Intent(this, JarvisService::class.java))
+                  Shared.serviceOn = true
+                  bgBtn.text = "👂✓"
+                  addMsg(false, "Arka plan dinleme açık. Başka uygulamadayken \"Hey Jarvis\" de. Bildirimdeki Durdur ile kapatabilirsin.")
+              }
+
+              // ---- ses girisi ----
+              private fun toggleLive() {
+                  if (live) {
+                      live = false; micBtn.text = "🎤"; sr?.cancel(); tts?.stop(); speaking = false; setState(0)
+                  } else {
+                      live = true; micBtn.text = "⏹"; startListening()
+                  }
+              }
+
+              private fun startListening() {
+                  if (busy || speaking || !live) return
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1); return
+                  }
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      addMsg(false, "Bu telefonda ses tanıma servisi yok. Google uygulamasını güncelle."); live = false; micBtn.text = "🎤"; return
+                  }
+                  if (sr == null) { sr = SpeechRecognizer.createSpeechRecognizer(this); sr!!.setRecognitionListener(listener) }
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR")
+                      .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                  sr!!.startListening(i)
+                  setState(1)
+              }
+
+              override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, g: IntArray) {
+                  super.onRequestPermissionsResult(rc, p, g)
+                  if (rc != 1) return
+                  if (g.isNotEmpty() && g[0] == PackageManager.PERMISSION_GRANTED) startListening()
+                  else { live = false; micBtn.text = "🎤"; addMsg(false, "Mikrofon izni gerekli.") }
+              }
+
+              private val listener = object : RecognitionListener {
+                  override fun onReadyForSpeech(p: Bundle?) {}
+                  override fun onBeginningOfSpeech() {}
+                  override fun onRmsChanged(v: Float) {}
+                  override fun onBufferReceived(b: ByteArray?) {}
+                  override fun onEndOfSpeech() {}
+                  override fun onEvent(t: Int, b: Bundle?) {}
+                  override fun onPartialResults(r: Bundle?) {
+                      val l = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                      if (!l.isNullOrEmpty()) input.setText(l[0])
+                  }
+                  override fun onResults(r: Bundle?) {
+                      val l = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                      input.setText("")
+                      val s = l?.firstOrNull()?.trim().orEmpty()
+                      if (s.isNotEmpty()) handle(s) else if (live) main.postDelayed({ startListening() }, 300)
+                  }
+                  override fun onError(e: Int) {
+                      input.setText("")
+                      if (e == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) { live = false; micBtn.text = "🎤"; setState(0); return }
+                      sr?.cancel()
+                      if (live) main.postDelayed({ startListening() }, 600) else setState(0)
+                  }
+              }
+
+              private fun handle(text: String) {
+                  if (busy) return
+                  addMsg(true, text)
+                  tts?.stop(); speaking = false
+                  val q = brain.quick(text)
+                  if (q != null) {
+                      if (q.isEmpty()) { setState(0); return }
+                      addMsg(false, q); speak(q); return
+                  }
+                  busy = true; setState(2)
+                  Thread {
+                      val r = brain.ask(text)
+                      runOnUiThread { busy = false; addMsg(false, r); speak(r) }
+                  }.start()
+              }
 
               private fun speak(t: String) {
                   if (!ttsReady) { afterSpeak(); return }
-                  val clean = t.replace(Regex("[*#_`]"), "").take(3500)
                   speaking = true; setState(3)
-                  tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "u" + System.nanoTime())
+                  tts?.speak(t.replace(Regex("[*#_`]"), "").take(3500), TextToSpeech.QUEUE_FLUSH, null, "u" + System.nanoTime())
               }
 
               private fun afterSpeak() {
@@ -395,6 +641,7 @@ jobs:
 
               override fun onPause() {
                   super.onPause()
+                  Shared.uiActive = false
                   if (live) { live = false; micBtn.text = "🎤"; sr?.cancel(); if (!speaking) setState(0) }
               }
 
@@ -477,6 +724,9 @@ jobs:
               id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
           }
           JEOF
+          cat > debug.keystore.b64 <<'JEOF'
+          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
+          JEOF
           cat > gradle.properties <<'JEOF'
           org.gradle.jvmargs=-Xmx3g
           android.useAndroidX=false
@@ -491,6 +741,7 @@ jobs:
           rootProject.name = "Jarvis"
           include ':app'
           JEOF
+          base64 -d debug.keystore.b64 > debug.keystore
       - name: Derle
         run: gradle assembleDebug --no-daemon
       - name: APK yayinla
