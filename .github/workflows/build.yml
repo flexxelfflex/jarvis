@@ -103,6 +103,7 @@ jobs:
           object Shared {
               @Volatile var uiActive = false
               @Volatile var serviceOn = false
+              val heard = java.util.concurrent.CopyOnWriteArrayList<String>()
           }
 
           class Brain private constructor(private val ctx: Context) {
@@ -160,6 +161,15 @@ jobs:
                   launch(Intent(Intent.ACTION_VIEW, Uri.parse(u)), label)
               }
 
+              private val sites = mapOf(
+                  "youtube" to "https://www.youtube.com", "instagram" to "https://www.instagram.com",
+                  "whatsapp" to "https://web.whatsapp.com", "spotify" to "https://open.spotify.com",
+                  "google" to "https://www.google.com", "gmail" to "https://mail.google.com",
+                  "netflix" to "https://www.netflix.com", "tiktok" to "https://www.tiktok.com",
+                  "harita" to "https://maps.google.com")
+
+              private fun norm(s: String) = s.lowercase(Locale.ROOT).replace('ı', 'i').filter { it.isLetterOrDigit() }
+
               private fun local(l: String): String? {
                   if (Regex("^(dur|sus|sessiz)\\b.{0,8}$").containsMatchIn(l)) return ""
                   if (Regex("yaşamak istemiyorum|ölmek istiyorum|intihar|kendime zarar|kendimi öldür").containsMatchIn(l))
@@ -176,13 +186,17 @@ jobs:
                   }
                   val m = Regex("^(.+?)\\s+(aç|ac|başlat|baslat)\\b").find(l)
                   if (m != null) {
-                      val name = m.groupValues[1].replace("uygulamasını", "").replace("uygulamasi", "").trim()
-                      if (name.isNotEmpty() && name.length < 25) {
+                      val name = m.groupValues[1].replace("uygulamasını", "").replace("uygulaması", "").replace("uygulamasi", "").trim()
+                      val nn = norm(name)
+                      if (nn.length in 3..24) {
                           val pm = ctx.packageManager
                           val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
-                          val hit = apps.firstOrNull { it.loadLabel(pm).toString().lowercase(tr).contains(name) }
+                          val hit = apps.firstOrNull { val ln = norm(it.loadLabel(pm).toString()); ln.length >= 3 && (ln.contains(nn) || nn.contains(ln)) }
                           val li = hit?.let { pm.getLaunchIntentForPackage(it.activityInfo.packageName) }
                           if (li != null) { launch(li, name); return "$name açılıyor." }
+                          val web = sites.entries.firstOrNull { nn.contains(it.key) }
+                          if (web != null) { openUrl(web.value, name); return "$name açılıyor." }
+                          if (key().isEmpty()) return "$name uygulamasını bulamadım."
                       }
                   }
                   return null
@@ -334,14 +348,14 @@ jobs:
                   return START_STICKY
               }
 
-              private fun notif(): Notification {
+              private fun notif(text: String = "\"Hey Jarvis\" de"): Notification {
                   val nm = getSystemService(NotificationManager::class.java)
                   nm.createNotificationChannel(NotificationChannel("jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW))
                   val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
                   val stop = PendingIntent.getService(this, 1, Intent(this, JarvisService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
                   return Notification.Builder(this, "jarvis")
                       .setContentTitle("Jarvis dinliyor")
-                      .setContentText("\"Hey Jarvis\" de")
+                      .setContentText(text)
                       .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                       .setContentIntent(open)
                       .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Durdur", stop).build())
@@ -390,6 +404,9 @@ jobs:
               }
 
               private fun heard(t: String) {
+                  Shared.heard.add(t)
+                  while (Shared.heard.size > 20) Shared.heard.removeAt(0)
+                  try { getSystemService(NotificationManager::class.java).notify(1, notif("Duydum: $t")) } catch (e: Exception) {}
                   val s = t.lowercase(brain.tr).trim()
                   if (awaitingCommand) { awaitingCommand = false; run(s); return }
                   val m = wake.find(s)
@@ -528,6 +545,10 @@ jobs:
               override fun onResume() {
                   super.onResume()
                   Shared.uiActive = true
+                  if (Shared.heard.isNotEmpty()) {
+                      addMsg(false, "🎙 Arka planda duyduklarım:\n" + Shared.heard.joinToString("\n"))
+                      Shared.heard.clear()
+                  }
                   bgBtn.text = if (Shared.serviceOn) "👂✓" else "👂"
               }
 
