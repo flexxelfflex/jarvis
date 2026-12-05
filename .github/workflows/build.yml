@@ -238,7 +238,12 @@ jobs:
           import android.content.pm.PackageManager
           import android.content.pm.ServiceInfo
           import android.graphics.drawable.Icon
+          import android.graphics.PixelFormat
           import android.os.Build
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
           import android.os.Bundle
           import android.os.Handler
           import android.os.IBinder
@@ -261,6 +266,21 @@ jobs:
               private var busy = false
               private var awaitingCommand = false
               private val wake = Regex("(hey |hay |ey )?[jcçh]arv[iı]s[a-zçğıöşü']*")
+
+              private var dot: View? = null
+
+              private fun addDot() {
+                  if (dot != null || !Settings.canDrawOverlays(this)) return
+                  try {
+                      val v = View(this)
+                      val lp = WindowManager.LayoutParams(1, 1, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                          PixelFormat.TRANSLUCENT)
+                      lp.gravity = Gravity.TOP or Gravity.START
+                      getSystemService(WindowManager::class.java).addView(v, lp)
+                      dot = v
+                  } catch (e: Exception) {}
+              }
 
               override fun onBind(i: Intent?): IBinder? = null
 
@@ -286,6 +306,7 @@ jobs:
                   else startForeground(1, n)
                   Shared.serviceOn = true
                   running = true
+                  addDot()
                   main.removeCallbacks(tick)
                   main.post(tick)
                   return START_STICKY
@@ -337,12 +358,12 @@ jobs:
                   override fun onResults(r: Bundle?) {
                       listening = false
                       val s = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-                      if (s.isNotEmpty()) heard(s) else main.postDelayed({ listen() }, 300)
+                      if (s.isNotEmpty()) heard(s) else main.postDelayed({ listen() }, 50)
                   }
                   override fun onError(e: Int) {
                       listening = false; awaitingCommand = false
                       sr?.cancel()
-                      main.postDelayed({ listen() }, 700)
+                      main.postDelayed({ listen() }, 100)
                   }
               }
 
@@ -350,7 +371,7 @@ jobs:
                   val s = t.lowercase(brain.tr).trim()
                   if (awaitingCommand) { awaitingCommand = false; run(s); return }
                   val m = wake.find(s)
-                  if (m == null) { main.postDelayed({ listen() }, 200); return }
+                  if (m == null) { main.postDelayed({ listen() }, 50); return }
                   val cmd = s.removeRange(m.range).trim(' ', ',', '.')
                   if (cmd.length < 2) { awaitingCommand = true; say("Efendim?") } else run(cmd)
               }
@@ -373,6 +394,8 @@ jobs:
 
               override fun onDestroy() {
                   running = false; Shared.serviceOn = false
+                  try { dot?.let { getSystemService(WindowManager::class.java).removeView(it) } } catch (e: Exception) {}
+                  dot = null
                   main.removeCallbacksAndMessages(null)
                   sr?.destroy(); tts?.shutdown()
                   super.onDestroy()
