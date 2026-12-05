@@ -121,6 +121,7 @@ jobs:
               private val SYS = "Sen JARVIS'sin: Tony Stark'in yapay zeka asistani gibi zeki, kibar, hafif esprili birisin. " +
                   "Turkce konus. Kisa ve net ol, cevaplar telefonda sesli okunacak; madde isareti, yildiz ve emoji kullanma. " +
                   "Kullanici bir sey sorarsa dogrusunu soyle, 'neden' ve 'neden olmasin' yonlerini acikla, gerekirse fikir sun. " +
+                  "Kullanici genc olabilir. Saglik sorunlarinda teshis koyma; dinlenmeyi ve bir yetiskine ya da doktora soylemeyi oner, ciddi belirtilerde 112. Kullanici cok kotu hissediyor ya da kendine zarar vermekten bahsediyorsa sicak ve destekleyici ol, guvendigi bir yetiskine ve 112ye yonlendir. " +
                   "Bilmedigini uydurma. Telefondaki uygulamalara ve kameraya sen dogrudan erisemezsin; bunu istenirse durustce soyle."
 
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -290,14 +291,17 @@ jobs:
 
               private fun local(l: String): String? {
                   if (Regex("^(dur|sus|sessiz)\\b.{0,8}$").containsMatchIn(l)) return ""
-                  if (l.contains("haber")) { openUrl("https://news.google.com/home?hl=tr&gl=TR&ceid=TR:tr"); return "Bugunun haberlerini aciyorum." }
+                  if (Regex("yaşamak istemiyorum|ölmek istiyorum|intihar|kendime zarar|kendimi öldür").containsMatchIn(l))
+                      return "Bunu duyduğuma çok üzüldüm. Yalnız değilsin. Lütfen şu an yanındaki bir yetişkine, anne babana ya da güvendiğin birine söyle. Kendini tehlikede hissediyorsan hemen 112'yi ara. İstersen burada seninle konuşmaya devam ederim."
+                  val haberIstek = (l.contains("haberler") || (l.contains("haber") && Regex("\\b(aç|ac|göster|goster)\\b").containsMatchIn(l))) && !l.contains("ne haber")
+                  if (haberIstek) { openUrl("https://news.google.com/home?hl=tr&gl=TR&ceid=TR:tr"); return "Bugünün haberlerini açıyorum." }
                   if (l.contains("saat kac")) return "Saat " + SimpleDateFormat("HH:mm", tr).format(Date())
                   if (l.contains("bugun gunlerden") || l.contains("bugün günlerden") || l.contains("tarih"))
-                      return "Bugun " + SimpleDateFormat("d MMMM yyyy EEEE", tr).format(Date())
+                      return "Bugün " + SimpleDateFormat("d MMMM yyyy EEEE", tr).format(Date())
                   val a = Regex("^ara\\s+(.+)$|^(.+)\\s+ara$").find(l)
                   if (a != null) {
                       val q = (a.groupValues[1].ifEmpty { a.groupValues[2] }).trim()
-                      openUrl("https://www.google.com/search?q=" + Uri.encode(q)); return "$q icin arama yapiyorum."
+                      openUrl("https://www.google.com/search?q=" + Uri.encode(q)); return "$q için arama yapıyorum."
                   }
                   val m = Regex("^(.+?)\\s+(aç|ac|başlat|baslat)\\b").find(l)
                   if (m != null) {
@@ -307,9 +311,19 @@ jobs:
                           val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
                           val hit = apps.firstOrNull { it.loadLabel(pm).toString().lowercase(tr).contains(name) }
                           val li = hit?.let { pm.getLaunchIntentForPackage(it.activityInfo.packageName) }
-                          if (li != null) { startActivity(li); return "$name aciliyor." }
+                          if (li != null) { startActivity(li); return "$name açılıyor." }
                       }
                   }
+                  return null
+              }
+
+              private fun offline(l: String): String? {
+                  if (Regex("hasta|iyi hissetmiyorum|başım ağrıyor|karnım ağrıyor|ateşim|midem bulan|boğazım ağrıyor").containsMatchIn(l))
+                      return "Geçmiş olsun. Kendini iyi hissetmiyorsan dinlen, su iç ve yanındaki bir yetişkine ya da anne babana söyle. Ateşin, şiddetli ağrın ya da nefes darlığın varsa hemen haber ver. Gerekirse doktora gitmelisin."
+                  if (Regex("nasılsın|iyi misin|naber|ne haber|n'aber").containsMatchIn(l)) return "İyiyim, teşekkür ederim. Sen nasılsın?"
+                  if (Regex("merhaba|selam|günaydın|iyi akşamlar").containsMatchIn(l)) return "Merhaba, ben Jarvis. Nasıl yardımcı olabilirim?"
+                  if (l.contains("sen kimsin") || l.contains("adın ne")) return "Ben Jarvis, senin sesli asistanın."
+                  if (Regex("teşekkür|sağ ol|sağol").containsMatchIn(l)) return "Rica ederim."
                   return null
               }
 
@@ -318,13 +332,13 @@ jobs:
                   addMsg(true, text)
                   tts?.stop(); speaking = false
                   val l = text.lowercase(tr)
-                  val lc = local(l)
+                  val lc = local(l) ?: (if (key().isEmpty()) offline(l) else null)
                   if (lc != null) {
                       if (lc.isEmpty()) { setState(0); return }
                       hist.add("user" to text); hist.add("model" to lc); save()
                       addMsg(false, lc); speak(lc); return
                   }
-                  if (key().isEmpty()) { val m = "API anahtari yok. Sag alttaki ⚙ dugmesinden gir."; addMsg(false, m); speak(m); return }
+                  if (key().isEmpty()) { val m = "API anahtarı yok. Sağ alttaki ⚙ düğmesinden gir."; addMsg(false, m); speak(m); return }
                   busy = true; setState(2)
                   hist.add("user" to text)
                   Thread {
@@ -357,13 +371,13 @@ jobs:
                   c.outputStream.use { it.write(body.toString().toByteArray()) }
                   val code = c.responseCode
                   val txt = (if (code < 400) c.inputStream else c.errorStream).bufferedReader().use { it.readText() }
-                  if (code == 429) return "Ucretsiz limit doldu, biraz bekleyip tekrar dene."
+                  if (code == 429) return "Ücretsiz limit doldu, biraz bekleyip tekrar dene."
                   if (code >= 400) throw Exception("HTTP $code " + txt.take(100))
                   val parts = JSONObject(txt).getJSONArray("candidates").getJSONObject(0)
                       .getJSONObject("content").getJSONArray("parts")
                   val sb = StringBuilder()
                   for (i in 0 until parts.length()) sb.append(parts.getJSONObject(i).optString("text"))
-                  return sb.toString().ifBlank { "Cevap alinamadi." }
+                  return sb.toString().ifBlank { "Cevap alınamadı." }
               }
 
               private fun speak(t: String) {
