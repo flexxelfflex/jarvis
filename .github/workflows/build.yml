@@ -68,6 +68,8 @@ jobs:
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
               <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
               <queries>
                   <intent><action android:name="android.speech.RecognitionService"/></intent>
                   <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
@@ -83,6 +85,11 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                      </intent-filter>
+                  </receiver>
                   <service android:name=".JarvisAccess" android:exported="true"
                       android:label="Jarvis"
                       android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
@@ -96,6 +103,36 @@ jobs:
                       android:foregroundServiceType="microphone"/>
               </application>
           </manifest>
+          JEOF
+          mkdir -p app/src/main/java/com/flex/jarvis
+          cat > app/src/main/java/com/flex/jarvis/BootReceiver.kt <<'JEOF'
+          package com.flex.jarvis
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          // Telefon yeniden acilinca Android mikrofonlu servisi kendiliginden baslatmaya izin vermez.
+          // Bu yuzden dokunulabilir bir bildirim birakir.
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  if (i.action != Intent.ACTION_BOOT_COMPLETED) return
+                  if (!c.getSharedPreferences("jarvis", Context.MODE_PRIVATE).getBoolean("bg", false)) return
+                  val nm = c.getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("jarvis_open", "Jarvis acilislar", NotificationManager.IMPORTANCE_HIGH))
+                  val pi = PendingIntent.getActivity(c, 4,
+                      Intent(c, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)
+                  nm.notify(4, Notification.Builder(c, "jarvis_open")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("Jarvis'i başlat")
+                      .setContentText("Dinlemeyi açmak için dokun")
+                      .setContentIntent(pi).setAutoCancel(true).build())
+              }
+          }
           JEOF
           mkdir -p app/src/main/java/com/flex/jarvis
           cat > app/src/main/java/com/flex/jarvis/Brain.kt <<'JEOF'
@@ -126,6 +163,7 @@ jobs:
               @Volatile var uiActive = false
               @Volatile var serviceOn = false
               @Volatile var access: Context? = null
+              @Volatile var stopRequested = false
               val heard = java.util.concurrent.CopyOnWriteArrayList<String>()
           }
 
@@ -239,6 +277,11 @@ jobs:
               private fun norm(s: String) = s.lowercase(Locale.ROOT).replace('ı', 'i').filter { it.isLetterOrDigit() }
 
               private fun local(l: String): String? {
+                  if (Regex("kendini durdur|dinlemeyi kapat|arka planı kapat|kendini kapat").containsMatchIn(l)) {
+                      Shared.stopRequested = true
+                      ctx.getSharedPreferences("jarvis", Context.MODE_PRIVATE).edit().putBoolean("bg", false).apply()
+                      return "Tamam, dinlemeyi kapatıyorum. Tekrar açmak için uygulamadaki kulak düğmesine dokun."
+                  }
                   if (Regex("^(dur|sus|sessiz|tamam|buldum)\\b.{0,8}$").containsMatchIn(l)) { Finder.stop(ctx); return "" }
                   if (Regex("nerdesin|neredesin|nerde sin|telefonu bul|zil çal").containsMatchIn(l)) { Finder.ring(ctx); return "Buradayım! Zil çalıyor." }
                   if (Regex("yaşamak istemiyorum|ölmek istiyorum|intihar|kendime zarar|kendimi öldür").containsMatchIn(l))
@@ -368,6 +411,7 @@ jobs:
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
+          import android.os.PowerManager
           import android.provider.Settings
           import android.speech.RecognitionListener
           import android.speech.RecognizerIntent
@@ -401,6 +445,7 @@ jobs:
               @Volatile private var voskRun = false
               @Volatile private var voskAlive = false
               private var modelLoading = false
+              private var wl: PowerManager.WakeLock? = null
               @Volatile private var lastSnap = 0L
               private val wake = Regex("([jcçhkgşy]ar[vwb][iı]?[sz]|[jcç]erv[iı]s|(hey|hay|he|ey)\\s*(servis|jar\\w*)|hejar\\w*|heijan)[a-zçğıöşü']*")
 
@@ -428,12 +473,21 @@ jobs:
               }
 
               override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
-                  if (i?.action == "STOP") { Shared.serviceOn = false; stopSelf(); return START_NOT_STICKY }
+                  if (i?.action == "STOP") {
+                      getSharedPreferences("jarvis", MODE_PRIVATE).edit().putBoolean("bg", false).apply()
+                      Shared.serviceOn = false; stopSelf(); return START_NOT_STICKY
+                  }
                   val n = notif("Ses motoru hazırlanıyor...")
                   if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
                   else startForeground(1, n)
                   Shared.serviceOn = true
                   running = true
+                  if (wl == null) {
+                      try {
+                          wl = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:listen")
+                          wl?.acquire()
+                      } catch (e: Exception) {}
+                  }
                   addOrb()
                   loadModel()
                   main.removeCallbacks(tick)
@@ -562,7 +616,7 @@ jobs:
                               var sum = 0.0
                               for (i in 0 until n) sum += buf[i].toDouble() * buf[i]
                               val rms = Math.sqrt(sum / n).toFloat()
-                              val g = (3000f / maxOf(rms, 1f)).coerceIn(1f, 8f)
+                              val g = (4000f / maxOf(rms, 1f)).coerceIn(1f, 20f)
                               for (i in 0 until n) {
                                   val v = (buf[i] * g).toInt().coerceIn(-32768, 32767)
                                   bytes[2 * i] = (v and 0xff).toByte()
@@ -640,6 +694,13 @@ jobs:
               }
 
               private fun listen() {
+                  if (Shared.stopRequested && !speaking) {
+                      Shared.stopRequested = false
+                      getSharedPreferences("jarvis", MODE_PRIVATE).edit().putBoolean("bg", false).apply()
+                      Shared.serviceOn = false
+                      stopSelf()
+                      return
+                  }
                   if (!running || speaking || busy || Shared.uiActive) return
                   if (voskReady && !awaitingCommand) { startVosk(); return }
                   googleListen()
@@ -654,6 +715,9 @@ jobs:
                   val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                       .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                       .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR")
+                      .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3500L)
+                      .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3500L)
+                      .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 6000L)
                   try { listening = true; sr!!.startListening(i) } catch (e: Exception) { listening = false }
               }
 
@@ -714,6 +778,7 @@ jobs:
                   orbView = null
                   sr?.destroy(); tts?.shutdown()
                   try { model?.close() } catch (e: Exception) {}
+                  try { if (wl?.isHeld == true) wl?.release() } catch (e: Exception) {}
                   super.onDestroy()
               }
           }
@@ -787,9 +852,10 @@ jobs:
                   sv.addView(log)
                   input = EditText(this).apply {
                       hint = "Jarvis'e yaz..."; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
-                      setSingleLine(true); imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                      setHorizontallyScrolling(false); minLines = 1; maxLines = 6
+                      gravity = Gravity.BOTTOM
                   }
-                  input.setOnEditorActionListener { _, _, _ -> send(); true }
                   val sendBtn = Button(this).apply { text = "➤"; setOnClickListener { send() } }
                   micBtn = Button(this).apply { text = "🎤"; setOnClickListener { toggleLive() } }
                   bgBtn = Button(this).apply { text = "👂"; setOnClickListener { toggleBg() } }
@@ -826,6 +892,10 @@ jobs:
                   if (Shared.heard.isNotEmpty()) {
                       addMsg(false, "🎙 Arka planda duyduklarım:\n" + Shared.heard.joinToString("\n"))
                       Shared.heard.clear()
+                  }
+                  if (!Shared.serviceOn && getSharedPreferences("jarvis", MODE_PRIVATE).getBoolean("bg", false)
+                      && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                      try { startForegroundService(Intent(this, JarvisService::class.java)); Shared.serviceOn = true } catch (e: Exception) {}
                   }
                   bgBtn.text = if (Shared.serviceOn) "👂✓" else "👂"
               }
@@ -872,6 +942,7 @@ jobs:
               private fun toggleBg() {
                   if (Shared.serviceOn) {
                       stopService(Intent(this, JarvisService::class.java)); Shared.serviceOn = false
+                      getSharedPreferences("jarvis", MODE_PRIVATE).edit().putBoolean("bg", false).apply()
                       bgBtn.text = "👂"; addMsg(false, "Arka plan dinleme kapandı."); return
                   }
                   if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -893,6 +964,7 @@ jobs:
                   }
                   startForegroundService(Intent(this, JarvisService::class.java))
                   Shared.serviceOn = true
+                  getSharedPreferences("jarvis", MODE_PRIVATE).edit().putBoolean("bg", true).apply()
                   bgBtn.text = "👂✓"
                   addMsg(false, "Arka plan dinleme açık. Başka uygulamadayken \"Hey Jarvis\" de. Bildirimdeki Durdur ile kapatabilirsin.")
               }
@@ -918,6 +990,9 @@ jobs:
                   val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                       .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                       .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR")
+                      .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3500L)
+                      .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3500L)
+                      .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 6000L)
                       .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                   sr!!.startListening(i)
                   setState(1)
@@ -979,6 +1054,11 @@ jobs:
 
               private fun afterSpeak() {
                   if (busy || speaking) return
+                  if (Shared.stopRequested) {
+                      Shared.stopRequested = false
+                      stopService(Intent(this, JarvisService::class.java)); Shared.serviceOn = false
+                      bgBtn.text = "👂"
+                  }
                   setState(0)
                   if (live) main.postDelayed({ startListening() }, 300)
               }
