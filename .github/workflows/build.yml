@@ -564,9 +564,10 @@ jobs:
                               dir.deleteRecursively()
                               copyAssets("model", dir)
                           }
-                          val root = dir.walkTopDown().maxDepth(3).firstOrNull { it.isDirectory && File(it, "am").isDirectory }
-                              ?: throw Exception("model dosyalari eksik; assets: " + (assets.list("")?.take(6)?.joinToString(",") ?: "yok") +
-                                  " | model: " + (assets.list("model")?.take(6)?.joinToString(",") ?: "yok"))
+                          val fm = dir.walkTopDown().maxDepth(4).firstOrNull { it.isFile && it.name == "final.mdl" }
+                          val root = fm?.parentFile?.let { if (it.name == "am") it.parentFile else it }
+                              ?: throw Exception("model dosyalari eksik; icerik: " + (dir.list()?.take(8)?.joinToString(",") ?: "bos") +
+                                  " | assets: " + (assets.list("model")?.take(6)?.joinToString(",") ?: "yok"))
                           mark.writeText("1")
                           LibVosk.setLogLevel(LogLevel.WARNINGS)
                           model = Model(root.absolutePath)
@@ -1187,12 +1188,19 @@ jobs:
       - name: Ses modelini indir
         run: |
           mkdir -p app/src/main/assets mtmp
-          curl -fL --retry 3 -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip
+          curl -fsSL --retry 3 -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip
           unzip -q model.zip -d mtmp
-          AM=$(find mtmp -type d -name am | head -1)
-          test -n "$AM"
-          mv "$(dirname "$AM")" app/src/main/assets/model
-          find app/src/main/assets/model -maxdepth 2 | head -30
+          echo "--- model icerigi ---"
+          find mtmp -maxdepth 3 | head -40
+          F=$(find mtmp -name final.mdl | head -1)
+          if [ -n "$F" ]; then
+            D=$(dirname "$F")
+            if [ "$(basename "$D")" = "am" ]; then D=$(dirname "$D"); fi
+          else
+            D=$(ls -d mtmp/*/ | head -1)
+          fi
+          echo "model klasoru: $D"
+          mv "$D" app/src/main/assets/model
       - name: Derle
         run: gradle assembleDebug --no-daemon
       - name: APK yayinla
