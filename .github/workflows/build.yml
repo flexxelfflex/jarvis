@@ -327,7 +327,7 @@ jobs:
               private var speaking = false
               private var busy = false
               private var awaitingCommand = false
-              private val wake = Regex("(hey |hay |ey )?[jcçh]arv[iı]s[a-zçğıöşü']*")
+              private val wake = Regex("([jcçh]arv[iı][sz]|[jcç]erv[iı]s|(hey|hay|he|ey)\\s*(servis|jar\\w*)|hejar\\w*|heijan)[a-zçğıöşü']*")
 
               private var dot: View? = null
 
@@ -437,7 +437,7 @@ jobs:
                   if (awaitingCommand) { awaitingCommand = false; run(s); return }
                   val m = wake.find(s)
                   if (m == null) { main.postDelayed({ listen() }, 50); return }
-                  val cmd = s.removeRange(m.range).trim(' ', ',', '.')
+                  val cmd = s.removeRange(m.range).trim(' ', ',', '.').replace(Regex("^(hey|hay|ey)\\s+"), "").trim(' ', ',', '.')
                   if (cmd.length < 2) { awaitingCommand = true; say("Efendim?") } else run(cmd)
               }
 
