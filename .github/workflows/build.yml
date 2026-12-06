@@ -76,6 +76,15 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <service android:name=".JarvisAccess" android:exported="true"
+                      android:label="Jarvis"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService"/>
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config"/>
+                  </service>
                   <service android:name=".JarvisService" android:exported="false"
                       android:foregroundServiceType="microphone"/>
               </application>
@@ -103,6 +112,7 @@ jobs:
           object Shared {
               @Volatile var uiActive = false
               @Volatile var serviceOn = false
+              @Volatile var access: Context? = null
               val heard = java.util.concurrent.CopyOnWriteArrayList<String>()
           }
 
@@ -141,7 +151,7 @@ jobs:
 
               private fun launch(i: Intent, label: String) {
                   i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                  try { ctx.startActivity(i) } catch (e: Exception) {}
+                  try { (Shared.access ?: ctx).startActivity(i) } catch (e: Exception) {}
                   if (Shared.uiActive) return
                   // Arka planda Android/Tecno acmayi engelleyebilir: dokunulabilir bildirim de birak
                   try {
@@ -262,6 +272,22 @@ jobs:
                   for (i in 0 until parts.length()) sb.append(parts.getJSONObject(i).optString("text"))
                   return sb.toString().ifBlank { "Cevap alınamadı." }
               }
+          }
+          JEOF
+          mkdir -p app/src/main/java/com/flex/jarvis
+          cat > app/src/main/java/com/flex/jarvis/JarvisAccess.kt <<'JEOF'
+          package com.flex.jarvis
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
+          import android.view.accessibility.AccessibilityEvent
+
+          // Sadece arka plandan uygulama acmaya yardim eder. Ekran icerigini okumaz, tiklamaz.
+          class JarvisAccess : AccessibilityService() {
+              override fun onServiceConnected() { super.onServiceConnected(); Shared.access = this }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+              override fun onUnbind(i: Intent?): Boolean { Shared.access = null; return super.onUnbind(i) }
           }
           JEOF
           mkdir -p app/src/main/java/com/flex/jarvis
@@ -783,6 +809,22 @@ jobs:
                   postInvalidateOnAnimation()
               }
           }
+          JEOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'JEOF'
+          <resources>
+              <string name="access_desc">Jarvis arka planda uygulama acabilmek icin kullanir. Ekrani okumaz, dokunmaz.</string>
+          </resources>
+          JEOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'JEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="false"
+              android:description="@string/access_desc"
+              android:notificationTimeout="500"/>
           JEOF
           cat > build.gradle <<'JEOF'
           plugins {
