@@ -48,6 +48,13 @@ jobs:
               }
               kotlinOptions { jvmTarget = '17' }
           }
+
+          dependencies {
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation('com.alphacephei:vosk-android:0.3.47') {
+                  exclude group: 'net.java.dev.jna'
+              }
+          }
           JEOF
           mkdir -p app/src/main
           cat > app/src/main/AndroidManifest.xml <<'JEOF'
@@ -99,6 +106,12 @@ jobs:
           import android.app.NotificationManager
           import android.app.PendingIntent
           import android.content.Context
+          import android.media.AudioAttributes
+          import android.media.AudioManager
+          import android.media.RingtoneManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
           import android.content.Intent
           import android.net.Uri
           import org.json.JSONArray
@@ -114,6 +127,51 @@ jobs:
               @Volatile var serviceOn = false
               @Volatile var access: Context? = null
               val heard = java.util.concurrent.CopyOnWriteArrayList<String>()
+          }
+
+          object Finder {
+              private var rt: android.media.Ringtone? = null
+              private var oldVol = -1
+              private val h = Handler(Looper.getMainLooper())
+
+              fun active() = rt != null
+
+              fun ring(ctx: Context) {
+                  stop(ctx)
+                  try {
+                      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      oldVol = am.getStreamVolume(AudioManager.STREAM_ALARM)
+                      am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0)
+                      val r = RingtoneManager.getRingtone(ctx, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
+                      r.audioAttributes = AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_ALARM)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+                      if (Build.VERSION.SDK_INT >= 28) r.isLooping = true
+                      r.play()
+                      rt = r
+                      h.postDelayed({ stop(ctx) }, 60000)
+                      val nm = ctx.getSystemService(NotificationManager::class.java)
+                      nm.createNotificationChannel(NotificationChannel("jarvis_open", "Jarvis acilislar", NotificationManager.IMPORTANCE_HIGH))
+                      val pi = PendingIntent.getActivity(ctx, 3,
+                          Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)
+                      nm.notify(3, Notification.Builder(ctx, "jarvis_open")
+                          .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
+                          .setContentTitle("Zil çalıyor").setContentText("Susturmak için dokun")
+                          .setContentIntent(pi).setAutoCancel(true).build())
+                  } catch (e: Exception) {}
+              }
+
+              fun stop(ctx: Context) {
+                  h.removeCallbacksAndMessages(null)
+                  try { rt?.stop() } catch (e: Exception) {}
+                  val was = rt != null
+                  rt = null
+                  if (oldVol >= 0) {
+                      try { (ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager).setStreamVolume(AudioManager.STREAM_ALARM, oldVol, 0) } catch (e: Exception) {}
+                      oldVol = -1
+                  }
+                  if (was) try { ctx.getSystemService(NotificationManager::class.java).cancel(3) } catch (e: Exception) {}
+              }
           }
 
           class Brain private constructor(private val ctx: Context) {
@@ -181,7 +239,8 @@ jobs:
               private fun norm(s: String) = s.lowercase(Locale.ROOT).replace('ı', 'i').filter { it.isLetterOrDigit() }
 
               private fun local(l: String): String? {
-                  if (Regex("^(dur|sus|sessiz)\\b.{0,8}$").containsMatchIn(l)) return ""
+                  if (Regex("^(dur|sus|sessiz|tamam|buldum)\\b.{0,8}$").containsMatchIn(l)) { Finder.stop(ctx); return "" }
+                  if (Regex("nerdesin|neredesin|nerde sin|telefonu bul|zil çal").containsMatchIn(l)) { Finder.ring(ctx); return "Buradayım! Zil çalıyor." }
                   if (Regex("yaşamak istemiyorum|ölmek istiyorum|intihar|kendime zarar|kendimi öldür").containsMatchIn(l))
                       return "Bunu duyduğuma çok üzüldüm. Yalnız değilsin. Lütfen şu an yanındaki bir yetişkine, anne babana ya da güvendiğin birine söyle. Kendini tehlikede hissediyorsan hemen 112'yi ara. İstersen burada seninle konuşmaya devam ederim."
                   val haberIstek = (l.contains("haberler") || (l.contains("haber") && Regex("\\b(aç|ac|göster|goster)\\b").containsMatchIn(l))) && !l.contains("ne haber")
@@ -299,22 +358,31 @@ jobs:
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.content.pm.ServiceInfo
-          import android.graphics.drawable.Icon
           import android.graphics.PixelFormat
+          import android.graphics.drawable.Icon
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
           import android.os.Build
-          import android.provider.Settings
-          import android.view.Gravity
-          import android.view.View
-          import android.view.WindowManager
           import android.os.Bundle
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
+          import android.provider.Settings
           import android.speech.RecognitionListener
           import android.speech.RecognizerIntent
           import android.speech.SpeechRecognizer
           import android.speech.tts.TextToSpeech
           import android.speech.tts.UtteranceProgressListener
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import org.json.JSONObject
+          import org.vosk.LibVosk
+          import org.vosk.LogLevel
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import java.io.File
 
           class JarvisService : Service() {
               private val main = Handler(Looper.getMainLooper())
@@ -327,22 +395,14 @@ jobs:
               private var speaking = false
               private var busy = false
               private var awaitingCommand = false
-              private val wake = Regex("([jcçh]arv[iı][sz]|[jcç]erv[iı]s|(hey|hay|he|ey)\\s*(servis|jar\\w*)|hejar\\w*|heijan)[a-zçğıöşü']*")
-
-              private var dot: View? = null
-
-              private fun addDot() {
-                  if (dot != null || !Settings.canDrawOverlays(this)) return
-                  try {
-                      val v = View(this)
-                      val lp = WindowManager.LayoutParams(1, 1, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-                          PixelFormat.TRANSLUCENT)
-                      lp.gravity = Gravity.TOP or Gravity.START
-                      getSystemService(WindowManager::class.java).addView(v, lp)
-                      dot = v
-                  } catch (e: Exception) {}
-              }
+              private var orbView: OrbView? = null
+              private var model: Model? = null
+              @Volatile private var voskReady = false
+              @Volatile private var voskRun = false
+              @Volatile private var voskAlive = false
+              private var modelLoading = false
+              @Volatile private var lastSnap = 0L
+              private val wake = Regex("([jcçhkgşy]ar[vwb][iı]?[sz]|[jcç]erv[iı]s|(hey|hay|he|ey)\\s*(servis|jar\\w*)|hejar\\w*|heijan)[a-zçğıöşü']*")
 
               override fun onBind(i: Intent?): IBinder? = null
 
@@ -354,24 +414,51 @@ jobs:
                           ttsReady = tts!!.setLanguage(brain.tr) >= TextToSpeech.LANG_AVAILABLE
                           tts!!.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                               override fun onStart(id: String?) {}
-                              override fun onDone(id: String?) { main.post { speaking = false; main.postDelayed({ listen() }, 300) } }
-                              @Deprecated("x") override fun onError(id: String?) { main.post { speaking = false; main.postDelayed({ listen() }, 300) } }
+                              override fun onDone(id: String?) { main.post { afterSpeak() } }
+                              @Deprecated("x") override fun onError(id: String?) { main.post { afterSpeak() } }
                           })
                       }
                   }
               }
 
+              private fun afterSpeak() {
+                  speaking = false
+                  setOrb(if (awaitingCommand) 1 else 0)
+                  main.postDelayed({ listen() }, 200)
+              }
+
               override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
                   if (i?.action == "STOP") { Shared.serviceOn = false; stopSelf(); return START_NOT_STICKY }
-                  val n = notif()
+                  val n = notif("Ses motoru hazırlanıyor...")
                   if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
                   else startForeground(1, n)
                   Shared.serviceOn = true
                   running = true
-                  addDot()
+                  addOrb()
+                  loadModel()
                   main.removeCallbacks(tick)
                   main.post(tick)
                   return START_STICKY
+              }
+
+              // ---- kucuk mavi Jarvis simgesi (ekranin ustunde) ----
+              private fun setOrb(s: Int) { orbView?.state = s }
+
+              private fun addOrb() {
+                  if (orbView != null || !Settings.canDrawOverlays(this)) return
+                  try {
+                      val d = resources.displayMetrics.density
+                      val v = OrbView(this)
+                      val px = (56 * d).toInt()
+                      val lp = WindowManager.LayoutParams(px, px, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                          PixelFormat.TRANSLUCENT)
+                      lp.gravity = Gravity.TOP or Gravity.END
+                      lp.x = (6 * d).toInt()
+                      lp.y = (36 * d).toInt()
+                      getSystemService(WindowManager::class.java).addView(v, lp)
+                      orbView = v
+                  } catch (e: Exception) {}
               }
 
               private fun notif(text: String = "\"Hey Jarvis\" de"): Notification {
@@ -388,18 +475,179 @@ jobs:
                       .setOngoing(true).build()
               }
 
-              // her 1.5 sn: uygulama acikken sus, kapaliyken dinle (takilmalara karsi bekci)
+              private fun updateNote(t: String) {
+                  try { getSystemService(NotificationManager::class.java).notify(1, notif(t)) } catch (e: Exception) {}
+              }
+
+              private fun logHeard(t: String) {
+                  Shared.heard.add(t)
+                  while (Shared.heard.size > 20) Shared.heard.removeAt(0)
+                  updateNote("Duydum: $t")
+              }
+
+              // ---- ses motoru (Vosk, cihazda, sessiz, surekli) ----
+              private fun copyAssets(src: String, dst: File) {
+                  val list = assets.list(src) ?: emptyArray()
+                  if (list.isEmpty()) {
+                      try {
+                          dst.parentFile?.mkdirs()
+                          assets.open(src).use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
+                      } catch (e: Exception) { dst.mkdirs() }
+                  } else {
+                      dst.mkdirs()
+                      for (n in list) copyAssets("$src/$n", File(dst, n))
+                  }
+              }
+
+              private fun loadModel() {
+                  if (modelLoading || model != null) return
+                  modelLoading = true
+                  Thread {
+                      try {
+                          val dir = File(filesDir, "model")
+                          val mark = File(filesDir, "model.ok")
+                          if (!mark.exists()) {
+                              dir.deleteRecursively()
+                              copyAssets("model", dir)
+                              if (!File(dir, "am").exists()) throw Exception("model dosyalari eksik")
+                              mark.writeText("1")
+                          }
+                          LibVosk.setLogLevel(LogLevel.WARNINGS)
+                          model = Model(dir.absolutePath)
+                          voskReady = true
+                          main.post { updateNote("\"Hey Jarvis\" de"); listen() }
+                      } catch (e: Throwable) {
+                          Shared.heard.add("Ses motoru açılamadı: " + (e.message ?: e.javaClass.simpleName))
+                      }
+                      modelLoading = false
+                  }.start()
+              }
+
+              private fun stopVosk() { voskRun = false }
+
+              private fun startVosk() {
+                  val mdl = model ?: return
+                  if (voskAlive || voskRun) return
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { stopSelf(); return }
+                  voskRun = true
+                  voskAlive = true
+                  setOrb(0)
+                  Thread {
+                      var ar: AudioRecord? = null
+                      var rec: Recognizer? = null
+                      try {
+                          val rate = 16000
+                          val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                          val a = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, 4096) * 2)
+                          ar = a
+                          if (a.state != AudioRecord.STATE_INITIALIZED) throw Exception("mikrofon acilamadi")
+                          val r = Recognizer(mdl, rate.toFloat())
+                          rec = r
+                          a.startRecording()
+                          val buf = ShortArray(2048)
+                          val bytes = ByteArray(4096)
+                          while (voskRun && !Shared.uiActive) {
+                              val n = a.read(buf, 0, buf.size)
+                              if (n <= 0) continue
+                              val now = System.currentTimeMillis()
+                              if (now - lastSnap > 1500 && isSnap(buf, n)) {
+                                  lastSnap = now
+                                  r.reset()
+                                  voskRun = false
+                                  main.post { onWake("[şıklatma]") }
+                                  break
+                              }
+                              // kisik sesler icin otomatik kazanc
+                              var sum = 0.0
+                              for (i in 0 until n) sum += buf[i].toDouble() * buf[i]
+                              val rms = Math.sqrt(sum / n).toFloat()
+                              val g = (3000f / maxOf(rms, 1f)).coerceIn(1f, 8f)
+                              for (i in 0 until n) {
+                                  val v = (buf[i] * g).toInt().coerceIn(-32768, 32767)
+                                  bytes[2 * i] = (v and 0xff).toByte()
+                                  bytes[2 * i + 1] = ((v shr 8) and 0xff).toByte()
+                              }
+                              val fin = r.acceptWaveForm(bytes, n * 2)
+                              val txt = if (fin) JSONObject(r.result).optString("text")
+                                        else JSONObject(r.partialResult).optString("partial")
+                              if (txt.isNotEmpty() && wake.containsMatchIn(txt)) {
+                                  r.reset()
+                                  voskRun = false
+                                  main.post { onWake(txt) }
+                              }
+                          }
+                      } catch (e: Throwable) {
+                          Shared.heard.add("Ses motoru hatası: " + (e.message ?: e.javaClass.simpleName))
+                          voskReady = false
+                      } finally {
+                          try { ar?.stop() } catch (e: Exception) {}
+                          try { ar?.release() } catch (e: Exception) {}
+                          try { rec?.close() } catch (e: Exception) {}
+                          voskRun = false
+                          voskAlive = false
+                      }
+                  }.start()
+              }
+
+              // parmak siklatmasi / el cirpma: kisa, keskin ve yuksek frekansli ani ses
+              private fun isSnap(buf: ShortArray, n: Int): Boolean {
+                  val w = 160
+                  val cnt = n / w
+                  if (cnt < 4) return false
+                  val en = DoubleArray(cnt)
+                  var total = 0.0
+                  for (k in 0 until cnt) {
+                      var s = 0.0
+                      for (i in k * w until (k + 1) * w) s += buf[i].toDouble() * buf[i]
+                      en[k] = s / w
+                      total += en[k]
+                  }
+                  var mx = 0
+                  for (k in 1 until cnt) if (en[k] > en[mx]) mx = k
+                  val peak = Math.sqrt(en[mx])
+                  val others = (total - en[mx]) / (cnt - 1)
+                  if (peak < 2500 || en[mx] < 30 * (others + 1)) return false
+                  var diff = 0.0
+                  var abs = 0.0
+                  for (i in maxOf(mx * w, 1) until (mx + 1) * w) {
+                      diff += Math.abs(buf[i].toDouble() - buf[i - 1])
+                      abs += Math.abs(buf[i].toDouble())
+                  }
+                  if (abs < 1 || diff / abs < 0.8) return false
+                  if (mx + 2 < cnt && en[mx + 2] > 0.3 * en[mx]) return false
+                  return true
+              }
+
+              private fun onWake(t: String) {
+                  logHeard(t)
+                  awaitingCommand = true
+                  setOrb(1)
+                  say("Efendim?")
+              }
+
+              // her 1.5 sn bekci: uygulama aciksa sus, kapaliysa dinle
               private val tick = object : Runnable {
                   override fun run() {
                       if (!running) return
-                      if (Shared.uiActive) { if (listening) { sr?.cancel(); listening = false } }
-                      else if (!listening && !speaking && !busy) listen()
+                      orbView?.visibility = if (Shared.uiActive) View.GONE else View.VISIBLE
+                      if (Shared.uiActive) {
+                          stopVosk()
+                          if (listening) { sr?.cancel(); listening = false }
+                      } else if (!speaking && !busy) listen()
                       main.postDelayed(this, 1500)
                   }
               }
 
               private fun listen() {
-                  if (!running || listening || speaking || busy || Shared.uiActive) return
+                  if (!running || speaking || busy || Shared.uiActive) return
+                  if (voskReady && !awaitingCommand) { startVosk(); return }
+                  googleListen()
+              }
+
+              // ---- komut dinleme (Google, tek seferlik) ----
+              private fun googleListen() {
+                  if (listening) return
                   if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { stopSelf(); return }
                   if (!SpeechRecognizer.isRecognitionAvailable(this)) return
                   if (sr == null) { sr = SpeechRecognizer.createSpeechRecognizer(this); sr!!.setRecognitionListener(l) }
@@ -420,31 +668,31 @@ jobs:
                   override fun onResults(r: Bundle?) {
                       listening = false
                       val s = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-                      if (s.isNotEmpty()) heard(s) else main.postDelayed({ listen() }, 50)
+                      if (s.isNotEmpty()) heard(s) else { awaitingCommand = false; setOrb(0); main.postDelayed({ listen() }, 100) }
                   }
                   override fun onError(e: Int) {
-                      listening = false; awaitingCommand = false
+                      listening = false; awaitingCommand = false; setOrb(0)
                       sr?.cancel()
-                      main.postDelayed({ listen() }, 100)
+                      main.postDelayed({ listen() }, 150)
                   }
               }
 
               private fun heard(t: String) {
-                  Shared.heard.add(t)
-                  while (Shared.heard.size > 20) Shared.heard.removeAt(0)
-                  try { getSystemService(NotificationManager::class.java).notify(1, notif("Duydum: $t")) } catch (e: Exception) {}
                   val s = t.lowercase(brain.tr).trim()
-                  if (awaitingCommand) { awaitingCommand = false; run(s); return }
+                  if (awaitingCommand) { awaitingCommand = false; logHeard(s); run(s); return }
+                  // yedek mod (ses motoru yoksa): uyandirma kelimesini Google ile ara
                   val m = wake.find(s)
                   if (m == null) { main.postDelayed({ listen() }, 50); return }
                   val cmd = s.removeRange(m.range).trim(' ', ',', '.').replace(Regex("^(hey|hay|ey)\\s+"), "").trim(' ', ',', '.')
-                  if (cmd.length < 2) { awaitingCommand = true; say("Efendim?") } else run(cmd)
+                  logHeard(s)
+                  if (cmd.length < 2) { awaitingCommand = true; setOrb(1); say("Efendim?") } else run(cmd)
               }
 
               private fun run(cmd: String) {
                   val q = brain.quick(cmd)
-                  if (q != null) { if (q.isNotEmpty()) say(q) else listen(); return }
+                  if (q != null) { if (q.isNotEmpty()) say(q) else { setOrb(0); listen() }; return }
                   busy = true
+                  setOrb(2)
                   Thread {
                       val r = brain.ask(cmd)
                       main.post { busy = false; say(r) }
@@ -452,17 +700,20 @@ jobs:
               }
 
               private fun say(t: String) {
-                  if (!ttsReady) { main.postDelayed({ listen() }, 300); return }
+                  if (!ttsReady) { awaitingCommand = false; setOrb(0); main.postDelayed({ listen() }, 300); return }
                   speaking = true
+                  setOrb(3)
                   tts?.speak(t.replace(Regex("[*#_`]"), "").take(3500), TextToSpeech.QUEUE_FLUSH, null, "s" + System.nanoTime())
               }
 
               override fun onDestroy() {
                   running = false; Shared.serviceOn = false
-                  try { dot?.let { getSystemService(WindowManager::class.java).removeView(it) } } catch (e: Exception) {}
-                  dot = null
+                  stopVosk()
                   main.removeCallbacksAndMessages(null)
+                  try { orbView?.let { getSystemService(WindowManager::class.java).removeView(it) } } catch (e: Exception) {}
+                  orbView = null
                   sr?.destroy(); tts?.shutdown()
+                  try { model?.close() } catch (e: Exception) {}
                   super.onDestroy()
               }
           }
@@ -571,6 +822,7 @@ jobs:
               override fun onResume() {
                   super.onResume()
                   Shared.uiActive = true
+                  Finder.stop(this)
                   if (Shared.heard.isNotEmpty()) {
                       addMsg(false, "🎙 Arka planda duyduklarım:\n" + Shared.heard.joinToString("\n"))
                       Shared.heard.clear()
@@ -850,6 +1102,12 @@ jobs:
           include ':app'
           JEOF
           base64 -d debug.keystore.b64 > debug.keystore
+      - name: Ses modelini indir
+        run: |
+          mkdir -p app/src/main/assets mtmp
+          curl -fL --retry 3 -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip
+          unzip -q model.zip -d mtmp
+          mv mtmp/* app/src/main/assets/model
       - name: Derle
         run: gradle assembleDebug --no-daemon
       - name: APK yayinla
