@@ -563,11 +563,13 @@ jobs:
                           if (!mark.exists()) {
                               dir.deleteRecursively()
                               copyAssets("model", dir)
-                              if (!File(dir, "am").exists()) throw Exception("model dosyalari eksik")
-                              mark.writeText("1")
                           }
+                          val root = dir.walkTopDown().maxDepth(3).firstOrNull { it.isDirectory && File(it, "am").isDirectory }
+                              ?: throw Exception("model dosyalari eksik; assets: " + (assets.list("")?.take(6)?.joinToString(",") ?: "yok") +
+                                  " | model: " + (assets.list("model")?.take(6)?.joinToString(",") ?: "yok"))
+                          mark.writeText("1")
                           LibVosk.setLogLevel(LogLevel.WARNINGS)
-                          model = Model(dir.absolutePath)
+                          model = Model(root.absolutePath)
                           voskReady = true
                           main.post { updateNote("\"Hey Jarvis\" de"); listen() }
                       } catch (e: Throwable) {
@@ -1187,7 +1189,10 @@ jobs:
           mkdir -p app/src/main/assets mtmp
           curl -fL --retry 3 -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip
           unzip -q model.zip -d mtmp
-          mv mtmp/* app/src/main/assets/model
+          AM=$(find mtmp -type d -name am | head -1)
+          test -n "$AM"
+          mv "$(dirname "$AM")" app/src/main/assets/model
+          find app/src/main/assets/model -maxdepth 2 | head -30
       - name: Derle
         run: gradle assembleDebug --no-daemon
       - name: APK yayinla
